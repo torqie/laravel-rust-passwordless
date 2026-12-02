@@ -56,8 +56,116 @@ fn create() -> Application {
     configure().create()
 }
 
+fn api_app() -> Application {
+    configure()
+        .with_envs([
+            ("PASSWORDLESS_API_ONLY", "true"),
+            (
+                "PASSWORDLESS_FRONTEND_CALLBACK_URL",
+                "https://example.test/sign-in/confirm",
+            ),
+        ])
+        .create()
+}
+
 async fn user() -> User {
     create!(User { email: EMAIL }).await.unwrap()
+}
+
+#[laravel::test(app = api_app)]
+async fn api_code_flow_uses_json_and_session_cookies(app: Application) {
+    let user = user().await;
+    let mail = mail::fake();
+    app.get("/auth/code").await.assert_status(405);
+    let csrf = app.get("/auth/csrf").await;
+    csrf.assert_ok().assert_header("cache-control", "no-store");
+    let csrf_body = csrf.json();
+    let token = csrf_body["token"].as_str().unwrap();
+
+    app.post("/auth/code")
+        .json(json!({ "email": "unknown@example.test" }))
+        .await
+        .assert_status(202);
+    assert!(mail.sent::<Message>().is_empty());
+    app.post("/auth/code")
+        .with_cookies_from(&csrf)
+        .header("sec-fetch-site", "same-site")
+        .header("x-csrf-token", token)
+        .json(json!({ "email": EMAIL }))
+        .await
+        .assert_status(202);
+    let messages = mail.sent::<Message>();
+    let code = messages[0]
+        .text()
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .last()
+        .unwrap();
+
+    let signed_in = app
+        .post("/auth/code/verify")
+        .with_cookies_from(&csrf)
+        .json(json!({ "email": EMAIL, "code": code }))
+        .await;
+    signed_in.assert_status(204).assert_authenticated_as(&user);
+    app.get("/dashboard")
+        .with_cookies_from(&signed_in)
+        .await
+        .assert_ok();
+    app.post("/auth/code/verify")
+        .json(json!({ "email": EMAIL, "code": code }))
+        .await
+        .assert_status(422)
+        .assert_guest();
+}
+
+#[laravel::test(app = api_app)]
+async fn api_magic_link_requires_post_and_matching_email(app: Application) {
+    let user = user().await;
+    let mail = mail::fake();
+    app.post("/auth/magic-link")
+        .json(json!({ "email": EMAIL }))
+        .await
+        .assert_status(202);
+    let messages = mail.sent::<Message>();
+    let callback = messages[0].text().unwrap().lines().nth(2).unwrap();
+    let (page, fragment) = callback.split_once('#').unwrap();
+    assert_eq!(page, "https://example.test/sign-in/confirm");
+    let (key, endpoint) = url::form_urlencoded::parse(fragment.as_bytes())
+        .next()
+        .unwrap();
+    assert_eq!(key, "passwordless");
+
+    app.get(endpoint.as_ref()).await.assert_status(405);
+    app.post(endpoint.as_ref())
+        .header("sec-fetch-site", "same-site")
+        .json(json!({ "email": EMAIL }))
+        .await
+        .assert_status(419)
+        .assert_guest();
+    app.post(endpoint.as_ref())
+        .json(json!({ "email": "other@example.test" }))
+        .await
+        .assert_status(422)
+        .assert_guest();
+    app.post(format!("{endpoint}&extra=1"))
+        .json(json!({ "email": EMAIL }))
+        .await
+        .assert_status(422)
+        .assert_guest();
+    app.post(endpoint.as_ref())
+        .json(json!({ "email": EMAIL }))
+        .await
+        .assert_status(204)
+        .assert_authenticated_as(&user);
+    app.post(endpoint.as_ref())
+        .json(json!({ "email": EMAIL }))
+        .await
+        .assert_status(422)
+        .assert_guest();
 }
 
 #[laravel::test(app = create)]

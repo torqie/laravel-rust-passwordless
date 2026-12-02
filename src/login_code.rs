@@ -68,6 +68,10 @@ pub(crate) async fn send<U: Authenticatable>(
         .await;
     }
 
+    if settings.api_only {
+        return Ok(private_response("".with_status(StatusCode::ACCEPTED)));
+    }
+
     session.flash(EMAIL_SESSION_KEY, email);
     Ok(private_response(Redirect::to(path("code/verify"))))
 }
@@ -130,5 +134,9 @@ pub(crate) async fn authenticate<U: Authenticatable>(
         method: PasswordlessMethod::LoginCode,
     })
     .await;
+    if settings.api_only {
+        return Ok(private_response("".with_status(StatusCode::NO_CONTENT)));
+    }
+
     redirect_after_auth(&settings.after_login)
 }

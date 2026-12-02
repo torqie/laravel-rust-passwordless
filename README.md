@@ -2,6 +2,21 @@
 
 Email existing users one-time sign-in links or short login codes. The crate registers both flows through a Laravel Rust service provider and signs users in with the host application's session guard. This release was tested against Laravel Rust 0.1.4.
 
+For a standalone Vue, React, or Svelte frontend, see the [JSON API and frontend setup](https://github.com/torqie/laravel-passwordless/tree/main/frontend#readme).
+
+## JSON API mode
+
+Starting with version 0.2.0, a standalone browser frontend can use the same Laravel session guard with JSON endpoints. Enable it on the backend and set the frontend route that will handle emailed magic links.
+
+```dotenv
+PASSWORDLESS_API_ONLY=true
+PASSWORDLESS_FRONTEND_CALLBACK_URL=https://example.com/sign-in/confirm
+```
+
+The backend serves a session CSRF token at `GET /auth/csrf`. Requests to `/auth/code` and `/auth/magic-link` accept an email address and return `202`. Send the email and code to `POST /auth/code/verify`, or send the email to the signed POST URL carried in the magic link callback fragment. Successful verification establishes the session and returns `204`. Send `Accept: application/json` and use the existing session cookie and CSRF middleware. Keep `APP_URL` set to the public origin serving the API.
+
+Read the [official Laravel Rust Passwordless docs](https://laravelpasswordless.com/rust) for installation and both sign-in flows.
+
 ## Install in a Laravel Rust app
 
 Install the registry release with Cargo.

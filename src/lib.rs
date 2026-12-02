@@ -42,6 +42,10 @@ type Lookup<U> = dyn Fn(String) -> Pin<Box<dyn Future<Output = laravel::Result<O
 pub struct PasswordlessConfig {
     #[env("PASSWORDLESS_INERTIA", default = false)]
     pub inertia: bool,
+    #[env("PASSWORDLESS_API_ONLY", default = false)]
+    pub api_only: bool,
+    #[env("PASSWORDLESS_FRONTEND_CALLBACK_URL", default = "")]
+    pub frontend_callback_url: String,
     #[env("PASSWORDLESS_MAGIC_LINKS", default = true)]
     pub magic_links: bool,
     #[env("PASSWORDLESS_LOGIN_CODES", default = true)]
@@ -100,18 +104,27 @@ impl<U: Authenticatable> ServiceProvider for PasswordlessServiceProvider<U> {
         app.discover(env!("CARGO_CRATE_NAME"));
         app.routing().web(move |routes| {
             routes.prefix(&config.route_prefix).group(|routes| {
+                if config.api_only {
+                    routes.get("/csrf", csrf);
+                }
                 if config.magic_links {
-                    routes.get("/magic-link", magic_link::request);
                     routes.post("/magic-link", magic_link::send::<U>);
-                    routes.get("/magic-link/sent", magic_link::sent);
-                    routes.get("/magic-link/{token}", magic_link::confirm::<U>);
-                    routes.post("/magic-link/{token}", magic_link::authenticate::<U>);
+                    if config.api_only {
+                        routes.post("/magic-link/{token}", magic_link::authenticate_api::<U>);
+                    } else {
+                        routes.get("/magic-link", magic_link::request);
+                        routes.get("/magic-link/sent", magic_link::sent);
+                        routes.get("/magic-link/{token}", magic_link::confirm::<U>);
+                        routes.post("/magic-link/{token}", magic_link::authenticate::<U>);
+                    }
                 }
                 if config.login_codes {
-                    routes.get("/code", login_code::request);
                     routes.post("/code", login_code::send::<U>);
-                    routes.get("/code/verify", login_code::verify);
                     routes.post("/code/verify", login_code::authenticate::<U>);
+                    if !config.api_only {
+                        routes.get("/code", login_code::request);
+                        routes.get("/code/verify", login_code::verify);
+                    }
                 }
             });
         });
@@ -119,7 +132,7 @@ impl<U: Authenticatable> ServiceProvider for PasswordlessServiceProvider<U> {
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
         let config = app.config().section::<PasswordlessConfig>();
-        if config.inertia && !cfg!(feature = "inertia") {
+        if !config.api_only && config.inertia && !cfg!(feature = "inertia") {
             return Err(std::io::Error::other(
                 "PASSWORDLESS_INERTIA requires the crate's inertia Cargo feature",
             )
@@ -151,6 +164,9 @@ impl<U: Authenticatable> ServiceProvider for PasswordlessServiceProvider<U> {
         }
         if config.magic_links {
             magic_link::app_origin(&app.config().app.url)?;
+            if config.api_only {
+                magic_link::frontend_callback(&config.frontend_callback_url)?;
+            }
         }
         Ok(())
     }
@@ -192,6 +208,10 @@ fn private_response(response: impl IntoResponse) -> Response {
     response
         .with_header("cache-control", "no-store")
         .with_header("referrer-policy", "no-referrer")
+}
+
+async fn csrf(session: Session) -> Response {
+    private_response(Json(serde_json::json!({ "token": session.token() })))
 }
 
 async fn deliver<U: Authenticatable>(

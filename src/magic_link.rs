@@ -2,7 +2,7 @@
 
 use laravel::auth::{Auth, Authenticatable};
 use laravel::prelude::*;
-use laravel::validation::ValidRequest;
+use laravel::validation::{InvalidInput, ValidRequest};
 use url::{Origin, Url};
 
 use crate::{
@@ -45,7 +45,9 @@ pub(crate) async fn send<U: Authenticatable>(
 
     if let Some(user) = accounts.find(email).await? {
         let (link, digest) = issue_for(&user, email).await?;
-        session.put(REQUESTED_LINK, digest);
+        if !settings.api_only {
+            session.put(REQUESTED_LINK, digest);
+        }
         deliver(
             user,
             PasswordlessMethod::MagicLink,
@@ -61,6 +63,10 @@ pub(crate) async fn send<U: Authenticatable>(
             ),
         )
         .await;
+    }
+
+    if settings.api_only {
+        return Ok(private_response("".with_status(StatusCode::ACCEPTED)));
     }
 
     Ok(private_response(Redirect::to(path("magic-link/sent"))))
@@ -81,11 +87,25 @@ async fn issue_for<U: Authenticatable>(user: &U, email: &str) -> laravel::Result
 
     let email = email.trim().to_lowercase();
     let token = tokens::random_hex::<32>()?;
-    let link =
-        laravel::url::temporary_signed_route(confirm::<U>, settings.ttl_minutes.minutes(), &token)?;
+    let ttl = settings.ttl_minutes.minutes();
+    let link = if settings.api_only {
+        laravel::url::temporary_signed_route(authenticate_api::<U>, ttl, &token)?
+    } else {
+        laravel::url::temporary_signed_route(confirm::<U>, ttl, &token)?
+    };
     if Url::parse(&link)?.origin() != app_origin(&config.app.url)? {
         return Err(laravel::abort(400));
     }
+    let link = if settings.api_only {
+        let mut callback = frontend_callback(&settings.frontend_callback_url)?;
+        let fragment = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("passwordless", &link)
+            .finish();
+        callback.set_fragment(Some(&fragment));
+        callback.into()
+    } else {
+        link
+    };
     let account = tokens::account(user, &email)?;
     let nonce = tokens::random_hex::<16>()?;
     let digest = tokens::link_digest(&token);
@@ -118,7 +138,7 @@ pub(crate) async fn confirm<U: Authenticatable>(
         && session.get::<String>(REQUESTED_LINK).as_deref() == Some(&tokens::link_digest(token))
     {
         session.forget(REQUESTED_LINK);
-        return redeem(auth, &accounts, token).await;
+        return redeem(auth, &accounts, token, None).await;
     }
 
     let action = request
@@ -138,7 +158,19 @@ pub(crate) async fn authenticate<U: Authenticatable>(
         return invalid_link();
     };
 
-    redeem(auth, &accounts, token).await
+    redeem(auth, &accounts, token, None).await
+}
+
+pub(crate) async fn authenticate_api<U: Authenticatable>(
+    auth: Auth<U>,
+    accounts: Inject<Accounts<U>>,
+    input: ValidRequest<EmailForm>,
+) -> laravel::Result<Response> {
+    let Some(token) = signed_token(input.request()) else {
+        return invalid_link();
+    };
+
+    redeem(auth, &accounts, token, Some(&input.email)).await
 }
 
 fn signed_token(request: &Request) -> Option<&str> {
@@ -149,13 +181,21 @@ fn signed_token(request: &Request) -> Option<&str> {
 
 fn invalid_link() -> laravel::Result<Response> {
     let config = laravel::config();
-    redirect_after_auth(&config.section::<PasswordlessConfig>().invalid_token)
+    let settings = config.section::<PasswordlessConfig>();
+    if settings.api_only {
+        return Err(InvalidInput::new()
+            .with("token", "This magic link is invalid or has expired.")
+            .into());
+    }
+
+    redirect_after_auth(&settings.invalid_token)
 }
 
 async fn redeem<U: Authenticatable>(
     auth: Auth<U>,
     accounts: &Accounts<U>,
     token: &str,
+    submitted_email: Option<&str>,
 ) -> laravel::Result<Response> {
     let Some(challenge) = tokens::for_link(token).await? else {
         return invalid_link();
@@ -163,6 +203,9 @@ async fn redeem<U: Authenticatable>(
     let Some(email) = challenge.email.as_deref() else {
         return invalid_link();
     };
+    if submitted_email.is_some_and(|submitted| submitted != email) {
+        return invalid_link();
+    }
     let Some(user) = accounts.find(email).await? else {
         return invalid_link();
     };
@@ -180,7 +223,27 @@ async fn redeem<U: Authenticatable>(
         method: PasswordlessMethod::MagicLink,
     })
     .await;
+    if settings.api_only {
+        return Ok(private_response("".with_status(StatusCode::NO_CONTENT)));
+    }
+
     redirect_after_auth(&settings.after_login)
+}
+
+pub(crate) fn frontend_callback(value: &str) -> laravel::Result<Url> {
+    let url = Url::parse(value)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(std::io::Error::other(
+            "PASSWORDLESS_FRONTEND_CALLBACK_URL must be an HTTP(S) URL without credentials or a fragment",
+        )
+        .into());
+    }
+    Ok(url)
 }
 
 pub(crate) fn app_origin(value: &str) -> laravel::Result<Origin> {
