@@ -1,0 +1,15 @@
+{% extends "passwordless::layout" %}
+{% block content %}
+<h1>Enter your sign-in code</h1>
+<p>If the email address matches an eligible account, you’ll receive a sign-in code.</p>
+<form method="post" action="{{ action }}">
+    {{ csrf_field() }}
+    <label for="email">Email address</label>
+    <input type="email" id="email" name="email" value="{{ old('email') or email }}" autocomplete="email" maxlength="254" required>
+    {% if error('email') %}<p role="alert">{{ error('email') }}</p>{% endif %}
+    <label for="code">Sign-in code</label>
+    <input type="text" id="code" name="code" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" maxlength="32" required>
+    {% if error('code') %}<p role="alert">{{ error('code') }}</p>{% endif %}
+    <button type="submit">Sign in</button>
+</form>
+{% endblock %}

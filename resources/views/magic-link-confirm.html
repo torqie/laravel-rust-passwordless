@@ -1,0 +1,8 @@
+{% extends "passwordless::layout" %}
+{% block content %}
+<h1>Sign in</h1>
+<form method="post" action="{{ action }}">
+    {{ csrf_field() }}
+    <button type="submit">Confirm sign-in</button>
+</form>
+{% endblock %}
